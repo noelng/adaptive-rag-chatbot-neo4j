@@ -29,12 +29,9 @@ black .
 isort .
 ```
 
-**Tests:**
-```bash
-cd backend && pytest
-```
+**Environment:** Copy `.env.example` to `.env` and fill in `GOOGLE_API_KEY`, `TAVILY_API_KEY`, `NEO4J_URI`, `NEO4J_USERNAME`, and `NEO4J_PASSWORD`.
 
-**Environment:** Copy `.env.example` to `.env` and fill in `GOOGLE_API_KEY` and `TAVILY_API_KEY`.
+> AuraDB Free instances pause after inactivity — resume at https://console.neo4j.io before starting the app.
 
 ## Architecture
 
@@ -44,7 +41,7 @@ Three-layer system: Streamlit frontend → FastAPI backend → LangGraph workflo
 frontend/app.py          Streamlit UI — calls backend /ask or /ask/stream
 backend/main.py          FastAPI — exposes /health, /ask, /ask/stream
 backend/src/workflow/    LangGraph state machine (the core RAG logic)
-backend/data/ingestion.py  Populates ChromaDB from URLs on first import
+backend/data/ingestion.py  Populates Neo4j AuraDB from URLs on first import
 ```
 
 ### LangGraph workflow (`backend/src/workflow/`)
@@ -75,24 +72,28 @@ route_question → WEBSEARCH ─────────────────
 
 ### Chains (`backend/src/workflow/chains/`)
 
-All four chains use structured output (Pydantic `binary_score: bool`) via `llm.with_structured_output(...)`:
+The four grader/router chains use structured output (Pydantic `binary_score: bool`) via `llm.with_structured_output(...)`. The generation chain is different — it uses `StrOutputParser` and returns a plain string.
 
-| Chain | Purpose | Key input fields |
-|---|---|---|
-| `router.py` | Routes to `"vectorstore"` or `"websearch"` | `question` |
-| `retrieval_grader.py` | Is this document relevant? | `question`, `document` (plain text) |
-| `hallucination_grader.py` | Is generation grounded in docs? | `documents` (plain text), `generation` |
-| `answer_grader.py` | Does generation answer the question? | `question`, `generation` |
+| Chain | Output type | Purpose | Key input fields |
+|---|---|---|---|
+| `router.py` | `RouteQuery` (structured) | Routes to `"vectorstore"` or `"websearch"` | `question` |
+| `retrieval_grader.py` | `binary_score: bool` | Is this document relevant? | `question`, `document` (plain text) |
+| `hallucination_grader.py` | `binary_score: bool` | Is generation grounded in docs? | `documents` (plain text), `generation` |
+| `answer_grader.py` | `binary_score: bool` | Does generation answer the question? | `question`, `generation` |
+| `generation.py` | `str` | Generate the final answer | `context`, `question` |
 
-**Critical:** `hallucination_grader` requires `documents` as concatenated plain text — never pass `Document` objects directly or `binary_score` will always be `False`. The fix is already applied in `graph.py:46-49`.
+**Critical:** `hallucination_grader` requires `documents` as concatenated plain text — never pass `Document` objects directly or `binary_score` will always be `False`. The fix is already applied in `graph.py:44-49`.
 
 ### LLM and embeddings (`backend/src/models/model.py`)
 
-Currently uses **Google Gemini** (`gemini-3-flash-preview` for chat, `gemini-embedding-001` for embeddings). Commented-out Ollama/Gemma3 code is left in place for local-model switching.
+- **LLM:** `gemini-2.0-flash` via `ChatGoogleGenerativeAI` (temperature=0)
+- **Embeddings:** `all-MiniLM-L6-v2` via `HuggingFaceEmbeddings` — runs locally, no API quota
+
+Commented-out Ollama/Gemma3 code is left in place for local-model switching.
 
 ### Knowledge base (`backend/data/ingestion.py`)
 
-On first import, documents are fetched from URLs, chunked, embedded, and stored in **Neo4j AuraDB** under a vector index named `rag_index`. On subsequent startups, `from_existing_index` reconnects without re-ingesting. Requires `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` env vars.
+On first import, documents are fetched from URLs, chunked (250 tokens, no overlap), embedded, and stored in **Neo4j AuraDB** under a vector index named `rag_index`. Subsequent startups call `from_existing_index` to reconnect without re-ingesting. Batched in groups of 20 with a 2-second delay to avoid rate limits.
 
 Default URLs are three Lilian Weng blog posts covering agents, prompt engineering, and adversarial attacks.
 
